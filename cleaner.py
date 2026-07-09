@@ -84,7 +84,15 @@ def ask_dir(prompt: str) -> Path:
 # Análisis
 # ---------------------------------------------------------------------------
 
-def mode_ref(ref: Path, target: Path, quarantine: Path) -> list[dict]:
+def folder_totals_from(files: list[dict], base: Path) -> dict[str, int]:
+    totals = defaultdict(int)
+    for f in files:
+        rel = f["path"].relative_to(base)
+        totals[str(rel.parent)] += 1
+    return totals
+
+
+def mode_ref(ref: Path, target: Path, quarantine: Path) -> tuple[list[dict], dict[str, int]]:
     print(f"\n[1/4] Escaneando referencia: {ref}")
     ref_files = scan_dir(ref)
     print(f"      {len(ref_files)} archivos")
@@ -106,18 +114,23 @@ def mode_ref(ref: Path, target: Path, quarantine: Path) -> list[dict]:
     cands_ref = [f for f in ref_files if f["name"] in needed_names or f["size"] in needed_sizes]
     print(f"      {len(cands_tgt)} candidatos en destino, {len(cands_ref)} en referencia")
 
+    folder_totals = folder_totals_from(tgt_files, target)
+
     if not cands_tgt:
-        return []
+        return [], folder_totals
 
     print(f"\n[4/4] Verificando hashes SHA-256...")
     hash_candidates(cands_tgt, "destino")
     hash_candidates(cands_ref, "referencia")
 
-    ref_hashes = {f["hash"] for f in cands_ref if f["hash"]}
+    ref_hash_to_path = {}
+    for f in cands_ref:
+        if f["hash"]:
+            ref_hash_to_path.setdefault(f["hash"], f["path"])
 
     rows = []
     for f in cands_tgt:
-        if not f["hash"] or f["hash"] not in ref_hashes:
+        if not f["hash"] or f["hash"] not in ref_hash_to_path:
             continue
         rel = f["path"].relative_to(target)
         rows.append({
@@ -128,11 +141,13 @@ def mode_ref(ref: Path, target: Path, quarantine: Path) -> list[dict]:
             "size_fmt": fmt_size(f["size"]),
             "hash": f["hash"],
             "quarantine_path": str(quarantine / rel),
+            "ref_path": str(ref_hash_to_path[f["hash"]]),
+            "folder_group": str(rel.parent),
         })
-    return rows
+    return rows, folder_totals
 
 
-def mode_dedup(target: Path, quarantine: Path, keep: str) -> list[dict]:
+def mode_dedup(target: Path, quarantine: Path, keep: str) -> tuple[list[dict], dict[str, int]]:
     print(f"\n[1/3] Escaneando: {target}")
     all_files = scan_dir(target)
     print(f"      {len(all_files)} archivos")
@@ -145,8 +160,10 @@ def mode_dedup(target: Path, quarantine: Path, keep: str) -> list[dict]:
     candidates = [f for grp in by_size.values() if len(grp) > 1 for f in grp]
     print(f"      {len(candidates)} candidatos con tamaño duplicado")
 
+    folder_totals = folder_totals_from(all_files, target)
+
     if not candidates:
-        return []
+        return [], folder_totals
 
     print(f"\n[3/3] Calculando hashes SHA-256...")
     hash_candidates(candidates, "procesando")
@@ -179,8 +196,10 @@ def mode_dedup(target: Path, quarantine: Path, keep: str) -> list[dict]:
                 "size_fmt": fmt_size(f["size"]),
                 "hash": hash_val,
                 "quarantine_path": str(quarantine / rel) if action == "ELIMINAR" else "",
+                "ref_path": "",
+                "folder_group": str(rel.parent),
             })
-    return rows
+    return rows, folder_totals
 
 
 # ---------------------------------------------------------------------------
@@ -188,14 +207,14 @@ def mode_dedup(target: Path, quarantine: Path, keep: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def write_csv(rows: list[dict], output: Path):
-    fieldnames = ["action", "path", "name_orig", "size_bytes", "size_fmt", "hash", "quarantine_path"]
+    fieldnames = ["action", "path", "name_orig", "size_bytes", "size_fmt", "hash", "quarantine_path", "ref_path", "folder_group"]
     with open(output, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
 
 
-def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str):
+def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str, folder_totals: dict[str, int]):
     candidates = [r for r in rows if r["action"] == "ELIMINAR"]
     total_size = sum(int(r["size_bytes"]) for r in candidates)
 
@@ -205,6 +224,10 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str)
         badge_color = "#28a745" if action == "CONSERVAR" else "#dc3545"
         badge = f'<span style="background:{badge_color};color:#fff;padding:2px 8px;border-radius:4px;font-size:12px">{action}</span>'
         path_short = r["path"]
+        ref_cell = (
+            f'<td style="word-break:break-all;font-size:13px">{r["ref_path"]}</td>'
+            if mode == "ref" else ""
+        )
         return (
             f'<tr style="background:{color}">'
             f"<td>{badge}</td>"
@@ -212,10 +235,49 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str)
             f"<td>{r['name_orig']}</td>"
             f"<td>{r['size_fmt']}</td>"
             f'<td style="font-size:11px;color:#555">{r["hash"][:16]}…</td>'
+            f"{ref_cell}"
             f"</tr>"
         )
 
-    rows_html = "\n".join(row_html(r) for r in rows)
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r["folder_group"]].append(r)
+
+    def group_size(group_rows):
+        return sum(int(r["size_bytes"]) for r in group_rows if r["action"] == "ELIMINAR")
+
+    def group_html(folder, group_rows):
+        dup_count = sum(1 for r in group_rows if r["action"] == "ELIMINAR")
+        dup_size = group_size(group_rows)
+        total_in_folder = folder_totals.get(folder, len(group_rows))
+        pct = (dup_count / total_in_folder * 100) if total_in_folder else 0
+        folder_label = folder if folder not in ("", ".") else "(raíz)"
+        rows_html = "\n".join(row_html(r) for r in group_rows)
+        return f"""
+<details>
+  <summary>
+    <strong>{folder_label}</strong>
+    — {dup_count} duplicado(s), {fmt_size(dup_size)}, {pct:.0f}% de la carpeta
+  </summary>
+  <table>
+    <thead>
+      <tr>
+        <th>Acción</th>
+        <th>Ruta</th>
+        <th>Nombre</th>
+        <th>Tamaño</th>
+        <th>Hash (SHA-256)</th>
+        {"<th>Ruta en referencia</th>" if mode == "ref" else ""}
+      </tr>
+    </thead>
+    <tbody>
+      {rows_html}
+    </tbody>
+  </table>
+</details>"""
+
+    sorted_groups = sorted(groups.items(), key=lambda kv: group_size(kv[1]), reverse=True)
+    groups_html = "\n".join(group_html(folder, group_rows) for folder, group_rows in sorted_groups)
 
     mode_label = "Referencia vs. Destino" if mode == "ref" else "Duplicados internos"
     ref_line = f"<li><strong>Referencia:</strong> {ref}</li>" if ref else ""
@@ -235,6 +297,12 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str)
   td {{ padding: 8px 12px; border-bottom: 1px solid #ddd; vertical-align: top; }}
   tr:hover td {{ filter: brightness(0.96); }}
   .note {{ font-size: 12px; color: #666; margin-top: 24px; }}
+  details {{ background: #fff; border: 1px solid #ddd; border-radius: 4px; margin-bottom: 10px; }}
+  summary {{ cursor: pointer; padding: 10px 14px; font-size: 14px; list-style: none; }}
+  summary::-webkit-details-marker {{ display: none; }}
+  summary::before {{ content: "▶ "; }}
+  details[open] summary::before {{ content: "▼ "; }}
+  details table {{ margin-top: 8px; }}
 </style>
 </head>
 <body>
@@ -249,20 +317,7 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str)
   </ul>
 </div>
 
-<table>
-  <thead>
-    <tr>
-      <th>Acción</th>
-      <th>Ruta</th>
-      <th>Nombre</th>
-      <th>Tamaño</th>
-      <th>Hash (SHA-256)</th>
-    </tr>
-  </thead>
-  <tbody>
-    {rows_html}
-  </tbody>
-</table>
+{groups_html}
 
 <p class="note">
   Para ejecutar la cuarentena, edita el CSV (<code>report.csv</code> en la misma carpeta) si necesitas cambiar alguna acción,
@@ -375,9 +430,9 @@ def interactive():
     print("-"*55)
 
     if mode == "ref":
-        rows = mode_ref(ref_path, target_path, quarantine)
+        rows, folder_totals = mode_ref(ref_path, target_path, quarantine)
     else:
-        rows = mode_dedup(target_path, quarantine, keep)
+        rows, folder_totals = mode_dedup(target_path, quarantine, keep)
 
     if not rows:
         print("\nNo se encontraron duplicados. Todo limpio.")
@@ -386,7 +441,7 @@ def interactive():
     write_csv(rows, csv_out)
     write_html(rows, html_out, mode,
                str(ref_path) if ref_path else "",
-               str(target_path))
+               str(target_path), folder_totals)
 
     candidates = [r for r in rows if r["action"] == "ELIMINAR"]
     total_size = sum(int(r["size_bytes"]) for r in candidates)
@@ -446,9 +501,9 @@ def main():
     html_out = args.output.with_suffix(".html")
 
     if args.mode == "ref":
-        rows = mode_ref(args.ref, args.target, quarantine)
+        rows, folder_totals = mode_ref(args.ref, args.target, quarantine)
     else:
-        rows = mode_dedup(args.target, quarantine, args.keep)
+        rows, folder_totals = mode_dedup(args.target, quarantine, args.keep)
 
     if not rows:
         print("\nNo se encontraron duplicados.")
@@ -457,7 +512,7 @@ def main():
     write_csv(rows, csv_out)
     write_html(rows, html_out, args.mode,
                str(args.ref) if args.ref else "",
-               str(args.target))
+               str(args.target), folder_totals)
 
     candidates = [r for r in rows if r["action"] == "ELIMINAR"]
     total_size = sum(int(r["size_bytes"]) for r in candidates)
