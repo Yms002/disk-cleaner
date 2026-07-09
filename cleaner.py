@@ -93,14 +93,17 @@ def mode_ref(ref: Path, target: Path, quarantine: Path) -> list[dict]:
     tgt_files = scan_dir(target)
     print(f"      {len(tgt_files)} archivos")
 
-    print(f"\n[3/4] Filtrando candidatos por nombre+tamaño...")
-    ref_index = defaultdict(list)
+    print(f"\n[3/4] Filtrando candidatos por nombre o tamaño...")
+    ref_names = defaultdict(list)
+    ref_sizes = defaultdict(list)
     for f in ref_files:
-        ref_index[(f["name"], f["size"])].append(f)
+        ref_names[f["name"]].append(f)
+        ref_sizes[f["size"]].append(f)
 
-    cands_tgt = [f for f in tgt_files if (f["name"], f["size"]) in ref_index]
-    needed_keys = {(f["name"], f["size"]) for f in cands_tgt}
-    cands_ref = [f for f in ref_files if (f["name"], f["size"]) in needed_keys]
+    cands_tgt = [f for f in tgt_files if f["name"] in ref_names or f["size"] in ref_sizes]
+    needed_names = {f["name"] for f in cands_tgt}
+    needed_sizes = {f["size"] for f in cands_tgt}
+    cands_ref = [f for f in ref_files if f["name"] in needed_names or f["size"] in needed_sizes]
     print(f"      {len(cands_tgt)} candidatos en destino, {len(cands_ref)} en referencia")
 
     if not cands_tgt:
