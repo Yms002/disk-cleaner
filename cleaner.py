@@ -202,12 +202,74 @@ def mode_dedup(target: Path, quarantine: Path, keep: str) -> tuple[list[dict], d
     return rows, folder_totals
 
 
+def mode_missing(target: Path, ref: Path, stage: Path) -> tuple[list[dict], dict[str, int]]:
+    """Find files in target with no content match anywhere in ref, to flag backup gaps."""
+    print(f"\n[1/4] Escaneando destino: {target}")
+    tgt_files = scan_dir(target)
+    print(f"      {len(tgt_files)} archivos")
+
+    print(f"\n[2/4] Escaneando referencia: {ref}")
+    ref_files = scan_dir(ref)
+    print(f"      {len(ref_files)} archivos")
+
+    print(f"\n[3/4] Filtrando candidatos por nombre o tamaño...")
+    ref_names = defaultdict(list)
+    ref_sizes = defaultdict(list)
+    for f in ref_files:
+        ref_names[f["name"]].append(f)
+        ref_sizes[f["size"]].append(f)
+
+    cands_tgt = [f for f in tgt_files if f["name"] in ref_names or f["size"] in ref_sizes]
+    cand_paths = {f["path"] for f in cands_tgt}
+    no_match_tgt = [f for f in tgt_files if f["path"] not in cand_paths]
+
+    needed_names = {f["name"] for f in cands_tgt}
+    needed_sizes = {f["size"] for f in cands_tgt}
+    cands_ref = [f for f in ref_files if f["name"] in needed_names or f["size"] in needed_sizes]
+    print(f"      {len(cands_tgt)} candidatos en destino, {len(cands_ref)} en referencia")
+
+    folder_totals = folder_totals_from(tgt_files, target)
+
+    if cands_tgt:
+        print(f"\n[4/4] Verificando hashes SHA-256...")
+        hash_candidates(cands_tgt, "destino")
+        hash_candidates(cands_ref, "referencia")
+
+    ref_hashes = {f["hash"] for f in cands_ref if f["hash"]}
+    missing = no_match_tgt + [f for f in cands_tgt if not f["hash"] or f["hash"] not in ref_hashes]
+
+    missing_by_folder = defaultdict(list)
+    for f in missing:
+        rel = f["path"].relative_to(target)
+        missing_by_folder[str(rel.parent)].append(f)
+
+    rows = []
+    for folder, files_in_folder in missing_by_folder.items():
+        fully_missing = "true" if folder_totals.get(folder, 0) == len(files_in_folder) else "false"
+        for f in files_in_folder:
+            rel = f["path"].relative_to(target)
+            rows.append({
+                "action": "RESPALDAR",
+                "path": str(f["path"]),
+                "name_orig": f["name_orig"],
+                "size_bytes": f["size"],
+                "size_fmt": fmt_size(f["size"]),
+                "hash": f["hash"],
+                "quarantine_path": "",
+                "ref_path": "",
+                "folder_group": folder,
+                "stage_path": str(stage / rel),
+                "folder_fully_missing": fully_missing,
+            })
+    return rows, folder_totals
+
+
 # ---------------------------------------------------------------------------
 # Salidas
 # ---------------------------------------------------------------------------
 
 def write_csv(rows: list[dict], output: Path):
-    fieldnames = ["action", "path", "name_orig", "size_bytes", "size_fmt", "hash", "quarantine_path", "ref_path", "folder_group"]
+    fieldnames = ["action", "path", "name_orig", "size_bytes", "size_fmt", "hash", "quarantine_path", "ref_path", "folder_group", "stage_path", "folder_fully_missing"]
     with open(output, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -215,18 +277,29 @@ def write_csv(rows: list[dict], output: Path):
 
 
 def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str, folder_totals: dict[str, int]):
-    candidates = [r for r in rows if r["action"] == "ELIMINAR"]
+    """Render the duplicate/backup-gap report, adapting labels and columns to the active mode."""
+    candidate_action = "RESPALDAR" if mode == "missing" else "ELIMINAR"
+    candidates = [r for r in rows if r["action"] == candidate_action]
     total_size = sum(int(r["size_bytes"]) for r in candidates)
+
+    action_colors = {
+        "CONSERVAR": ("#d4edda", "#28a745"),
+        "ELIMINAR": ("#f8d7da", "#dc3545"),
+        "RESPALDAR": ("#fff3cd", "#fd7e14"),
+    }
 
     def row_html(r):
         action = r["action"]
-        color = "#d4edda" if action == "CONSERVAR" else "#f8d7da"
-        badge_color = "#28a745" if action == "CONSERVAR" else "#dc3545"
+        color, badge_color = action_colors.get(action, ("#f8f9fa", "#6c757d"))
         badge = f'<span style="background:{badge_color};color:#fff;padding:2px 8px;border-radius:4px;font-size:12px">{action}</span>'
         path_short = r["path"]
         ref_cell = (
             f'<td style="word-break:break-all;font-size:13px">{r["ref_path"]}</td>'
             if mode == "ref" else ""
+        )
+        stage_cell = (
+            f'<td style="word-break:break-all;font-size:13px">{r["stage_path"]}</td>'
+            if mode == "missing" else ""
         )
         return (
             f'<tr style="background:{color}">'
@@ -236,6 +309,7 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str,
             f"<td>{r['size_fmt']}</td>"
             f'<td style="font-size:11px;color:#555">{r["hash"][:16]}…</td>'
             f"{ref_cell}"
+            f"{stage_cell}"
             f"</tr>"
         )
 
@@ -244,20 +318,33 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str,
         groups[r["folder_group"]].append(r)
 
     def group_size(group_rows):
-        return sum(int(r["size_bytes"]) for r in group_rows if r["action"] == "ELIMINAR")
+        return sum(int(r["size_bytes"]) for r in group_rows if r["action"] == candidate_action)
+
+    def group_fully_missing(group_rows):
+        return mode == "missing" and bool(group_rows) and group_rows[0].get("folder_fully_missing") == "true"
 
     def group_html(folder, group_rows):
-        dup_count = sum(1 for r in group_rows if r["action"] == "ELIMINAR")
+        dup_count = sum(1 for r in group_rows if r["action"] == candidate_action)
         dup_size = group_size(group_rows)
         total_in_folder = folder_totals.get(folder, len(group_rows))
         pct = (dup_count / total_in_folder * 100) if total_in_folder else 0
         folder_label = folder if folder not in ("", ".") else "(raíz)"
         rows_html = "\n".join(row_html(r) for r in group_rows)
+        fully_missing_badge = (
+            '<span style="background:#fd7e14;color:#fff;padding:2px 8px;border-radius:4px;font-size:12px;margin-left:8px">📦 MOVER CARPETA ENTERA</span>'
+            if group_fully_missing(group_rows) else ""
+        )
+        summary_text = (
+            f"— {dup_count} sin respaldar, {fmt_size(dup_size)}, {pct:.0f}% de la carpeta"
+            if mode == "missing" else
+            f"— {dup_count} duplicado(s), {fmt_size(dup_size)}, {pct:.0f}% de la carpeta"
+        )
         return f"""
-<details>
+<details{' open' if group_fully_missing(group_rows) else ''}>
   <summary>
     <strong>{folder_label}</strong>
-    — {dup_count} duplicado(s), {fmt_size(dup_size)}, {pct:.0f}% de la carpeta
+    {summary_text}
+    {fully_missing_badge}
   </summary>
   <table>
     <thead>
@@ -268,6 +355,7 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str,
         <th>Tamaño</th>
         <th>Hash (SHA-256)</th>
         {"<th>Ruta en referencia</th>" if mode == "ref" else ""}
+        {"<th>Ruta en staging</th>" if mode == "missing" else ""}
       </tr>
     </thead>
     <tbody>
@@ -276,11 +364,25 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str,
   </table>
 </details>"""
 
-    sorted_groups = sorted(groups.items(), key=lambda kv: group_size(kv[1]), reverse=True)
+    if mode == "missing":
+        sorted_groups = sorted(
+            groups.items(),
+            key=lambda kv: (not group_fully_missing(kv[1]), -group_size(kv[1])),
+        )
+    else:
+        sorted_groups = sorted(groups.items(), key=lambda kv: group_size(kv[1]), reverse=True)
     groups_html = "\n".join(group_html(folder, group_rows) for folder, group_rows in sorted_groups)
 
-    mode_label = "Referencia vs. Destino" if mode == "ref" else "Duplicados internos"
+    mode_labels = {"ref": "Referencia vs. Destino", "dedup": "Duplicados internos", "missing": "Comprobación de backup"}
+    mode_label = mode_labels[mode]
     ref_line = f"<li><strong>Referencia:</strong> {ref}</li>" if ref else ""
+    fully_missing_folders = sum(1 for g in groups.values() if group_fully_missing(g))
+    missing_summary_line = (
+        f"<li><strong>Carpetas candidatas a mover enteras:</strong> {fully_missing_folders}</li>"
+        if mode == "missing" else ""
+    )
+    summary_label = "Archivos sin respaldar" if mode == "missing" else "Duplicados a eliminar"
+    size_label = "Espacio pendiente de respaldo" if mode == "missing" else "Espacio recuperable"
 
     html = f"""<!DOCTYPE html>
 <html lang="es">
@@ -312,8 +414,9 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str,
     <li><strong>Modo:</strong> {mode_label}</li>
     {ref_line}
     <li><strong>Destino:</strong> {target}</li>
-    <li><strong>Duplicados a eliminar:</strong> {len(candidates)} archivos</li>
-    <li><strong>Espacio recuperable:</strong> {fmt_size(total_size)}</li>
+    <li><strong>{summary_label}:</strong> {len(candidates)} archivos</li>
+    <li><strong>{size_label}:</strong> {fmt_size(total_size)}</li>
+    {missing_summary_line}
   </ul>
 </div>
 
@@ -376,6 +479,49 @@ def execute_quarantine(csv_path: Path):
     print("Cuando estés seguro, borra la carpeta de cuarentena manualmente.")
 
 
+def stage_missing(csv_path: Path):
+    """Copy files flagged RESPALDAR into the staging folder, leaving target and ref untouched."""
+    if not csv_path.exists():
+        print(f"[ERROR] No se encuentra el CSV: {csv_path}")
+        sys.exit(1)
+
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        rows = [r for r in csv.DictReader(f) if r["action"] == "RESPALDAR"]
+
+    if not rows:
+        print("El CSV no tiene entradas RESPALDAR. Nada que hacer.")
+        return
+
+    total_size = sum(int(r["size_bytes"]) for r in rows)
+    print(f"\n  Archivos a copiar a staging: {len(rows)}")
+    print(f"  Tamaño total:                 {fmt_size(total_size)}")
+    print()
+    confirm = input("¿Copiar a la carpeta de staging? (no se toca target ni referencia) [s/N] ").strip().lower()
+    if confirm != "s":
+        print("Cancelado.")
+        return
+
+    copied = skipped = errors = 0
+    for row in rows:
+        src = Path(row["path"])
+        dst = Path(row["stage_path"])
+        if not src.exists():
+            skipped += 1
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(src), str(dst))
+            copied += 1
+        except Exception as e:
+            print(f"  [ERROR] {src}: {e}")
+            errors += 1
+
+    print(f"\nCopiados: {copied} | Ignorados: {skipped} | Errores: {errors}")
+    if rows:
+        print(f"Staging: {Path(rows[0]['stage_path']).parent.parent}")
+    print("Muévelo manualmente a tu carpeta de backup cuando quieras.")
+
+
 # ---------------------------------------------------------------------------
 # Modo interactivo
 # ---------------------------------------------------------------------------
@@ -388,30 +534,34 @@ def interactive():
     print("  1. Comparar con una carpeta de referencia (modo ref)")
     print("  2. Buscar duplicados dentro de una carpeta (modo dedup)")
     print("  3. Ejecutar cuarentena con un informe ya generado")
+    print("  4. Comprobar qué falta respaldar (modo missing)")
     print()
 
-    choice = ask("Elige una opción (1/2/3)").strip()
+    choice = ask("Elige una opción (1/2/3/4)").strip()
 
     if choice == "3":
         csv_path = Path(ask("Ruta del CSV (report.csv)").strip('"'))
         execute_quarantine(csv_path)
         return
 
-    if choice not in ("1", "2"):
+    if choice not in ("1", "2", "4"):
         print("Opción no válida.")
         sys.exit(1)
 
-    mode = "ref" if choice == "1" else "dedup"
+    mode = {"1": "ref", "2": "dedup", "4": "missing"}[choice]
     ref_path = None
 
-    if mode == "ref":
+    if mode in ("ref", "missing"):
         print()
-        ref_path = ask_dir("Carpeta de REFERENCIA (la que está bien organizada)")
+        label = "REFERENCIA (la que está bien organizada)" if mode == "ref" else "REFERENCIA / BACKUP existente"
+        ref_path = ask_dir(f"Carpeta de {label}")
 
     print()
-    target_path = ask_dir("Carpeta a LIMPIAR (la que tiene posibles duplicados)")
+    target_label = "a ANALIZAR (la que quieres comprobar si está respaldada)" if mode == "missing" else "a LIMPIAR (la que tiene posibles duplicados)"
+    target_path = ask_dir(f"Carpeta {target_label}")
 
     quarantine = target_path.parent / "quarantine"
+    stage = target_path.parent / "to_backup"
     print()
     out_dir = target_path.parent
     csv_out = out_dir / "report.csv"
@@ -431,11 +581,13 @@ def interactive():
 
     if mode == "ref":
         rows, folder_totals = mode_ref(ref_path, target_path, quarantine)
+    elif mode == "missing":
+        rows, folder_totals = mode_missing(target_path, ref_path, stage)
     else:
         rows, folder_totals = mode_dedup(target_path, quarantine, keep)
 
     if not rows:
-        print("\nNo se encontraron duplicados. Todo limpio.")
+        print("\nNo se encontraron duplicados. Todo limpio." if mode != "missing" else "\nTodo está respaldado. Nada que hacer.")
         return
 
     write_csv(rows, csv_out)
@@ -443,24 +595,37 @@ def interactive():
                str(ref_path) if ref_path else "",
                str(target_path), folder_totals)
 
-    candidates = [r for r in rows if r["action"] == "ELIMINAR"]
+    candidate_action = "RESPALDAR" if mode == "missing" else "ELIMINAR"
+    candidates = [r for r in rows if r["action"] == candidate_action]
     total_size = sum(int(r["size_bytes"]) for r in candidates)
 
     print(f"\n{'='*55}")
-    print(f"  Duplicados encontrados: {len(candidates)}")
-    print(f"  Espacio recuperable:    {fmt_size(total_size)}")
+    if mode == "missing":
+        print(f"  Archivos sin respaldar:        {len(candidates)}")
+        print(f"  Espacio pendiente de respaldo: {fmt_size(total_size)}")
+    else:
+        print(f"  Duplicados encontrados: {len(candidates)}")
+        print(f"  Espacio recuperable:    {fmt_size(total_size)}")
     print(f"{'='*55}")
     print(f"\n  Informe visual: {html_out}")
     print(f"  (ábrelo en el navegador con doble clic)")
     print(f"\n  CSV de ejecución: {csv_out}")
     print()
 
-    go = ask("¿Ejecutar cuarentena ahora? [s/N]", "N").lower()
-    if go == "s":
-        execute_quarantine(csv_out)
+    if mode == "missing":
+        go = ask("¿Copiar a la carpeta de staging ahora? [s/N]", "N").lower()
+        if go == "s":
+            stage_missing(csv_out)
+        else:
+            print(f"\nCuando estés listo, ejecuta:")
+            print(f'  python "C:\\Users\\yeray\\disk-cleaner\\cleaner.py" --execute-backup "{csv_out}"')
     else:
-        print(f"\nCuando estés listo, ejecuta:")
-        print(f'  python "C:\\Users\\yeray\\disk-cleaner\\cleaner.py" --execute "{csv_out}"')
+        go = ask("¿Ejecutar cuarentena ahora? [s/N]", "N").lower()
+        if go == "s":
+            execute_quarantine(csv_out)
+        else:
+            print(f"\nCuando estés listo, ejecuta:")
+            print(f'  python "C:\\Users\\yeray\\disk-cleaner\\cleaner.py" --execute "{csv_out}"')
 
 
 # ---------------------------------------------------------------------------
@@ -473,40 +638,48 @@ def main():
         return
 
     parser = argparse.ArgumentParser(description="Limpiador de duplicados.")
-    parser.add_argument("--mode", choices=["ref", "dedup"])
+    parser.add_argument("--mode", choices=["ref", "dedup", "missing"])
     parser.add_argument("--ref", type=Path)
     parser.add_argument("--target", type=Path)
     parser.add_argument("--quarantine", type=Path)
+    parser.add_argument("--stage", type=Path)
     parser.add_argument("--output", type=Path, default=Path("report.csv"))
     parser.add_argument("--keep", choices=["shortest_path", "oldest", "newest"], default="shortest_path")
     parser.add_argument("--execute", type=Path, metavar="CSV")
+    parser.add_argument("--execute-backup", type=Path, metavar="CSV")
     args = parser.parse_args()
 
     if args.execute:
         execute_quarantine(args.execute)
+        return
+    if args.execute_backup:
+        stage_missing(args.execute_backup)
         return
 
     if not args.mode:
         parser.error("--mode es requerido")
     if not args.target or not args.target.is_dir():
         parser.error("--target no existe o no es un directorio")
-    if args.mode == "ref":
+    if args.mode in ("ref", "missing"):
         if not args.ref:
-            parser.error("--mode ref requiere --ref")
+            parser.error(f"--mode {args.mode} requiere --ref")
         if not args.ref.is_dir():
             parser.error(f"--ref no existe: {args.ref}")
 
     quarantine = args.quarantine or args.target.parent / "quarantine"
+    stage = args.stage or args.target.parent / "to_backup"
     csv_out = args.output
     html_out = args.output.with_suffix(".html")
 
     if args.mode == "ref":
         rows, folder_totals = mode_ref(args.ref, args.target, quarantine)
+    elif args.mode == "missing":
+        rows, folder_totals = mode_missing(args.target, args.ref, stage)
     else:
         rows, folder_totals = mode_dedup(args.target, quarantine, args.keep)
 
     if not rows:
-        print("\nNo se encontraron duplicados.")
+        print("\nNo se encontraron duplicados." if args.mode != "missing" else "\nTodo está respaldado.")
         return
 
     write_csv(rows, csv_out)
@@ -514,11 +687,17 @@ def main():
                str(args.ref) if args.ref else "",
                str(args.target), folder_totals)
 
-    candidates = [r for r in rows if r["action"] == "ELIMINAR"]
+    candidate_action = "RESPALDAR" if args.mode == "missing" else "ELIMINAR"
+    candidates = [r for r in rows if r["action"] == candidate_action]
     total_size = sum(int(r["size_bytes"]) for r in candidates)
-    print(f"\nDuplicados: {len(candidates)} — {fmt_size(total_size)} recuperables")
-    print(f"Informe: {html_out}")
-    print(f"Para ejecutar: python cleaner.py --execute \"{csv_out}\"")
+    if args.mode == "missing":
+        print(f"\nSin respaldar: {len(candidates)} — {fmt_size(total_size)} pendientes")
+        print(f"Informe: {html_out}")
+        print(f"Para copiar a staging: python cleaner.py --execute-backup \"{csv_out}\"")
+    else:
+        print(f"\nDuplicados: {len(candidates)} — {fmt_size(total_size)} recuperables")
+        print(f"Informe: {html_out}")
+        print(f"Para ejecutar: python cleaner.py --execute \"{csv_out}\"")
 
 
 if __name__ == "__main__":
