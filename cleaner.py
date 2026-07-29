@@ -254,7 +254,7 @@ def mode_missing(target: Path, ref: Path, stage: Path) -> tuple[list[dict], dict
                 "name_orig": f["name_orig"],
                 "size_bytes": f["size"],
                 "size_fmt": fmt_size(f["size"]),
-                "hash": f["hash"],
+                "hash": f.get("hash", ""),
                 "quarantine_path": "",
                 "ref_path": "",
                 "folder_group": folder,
