@@ -16,6 +16,9 @@ from collections import defaultdict
 from pathlib import Path
 
 CHUNK_SIZE = 1024 * 1024  # 1 MB
+IGNORED_DIRS = {".thumbnails"}  # regenerable thumbnail caches
+IGNORED_FILES = {"desktop.ini"}  # Windows folder metadata
+IMAGE_EXTENSIONS ={".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
 
 
 # ---------------------------------------------------------------------------
@@ -36,8 +39,11 @@ def sha256(path: Path) -> str:
 
 def scan_dir(root: Path) -> list[dict]:
     files = []
-    for dirpath, _, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d.lower() not in IGNORED_DIRS]
         for name in filenames:
+            if name.lower() in IGNORED_FILES:
+                continue
             full = Path(dirpath) / name
             try:
                 size = full.stat().st_size
@@ -288,6 +294,13 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str,
         "RESPALDAR": ("#fff3cd", "#fd7e14"),
     }
 
+    def preview_html(path_str: str) -> str:
+        """Return a lazy-loaded thumbnail for image files, empty string otherwise."""
+        p = Path(path_str)
+        if p.suffix.lower() not in IMAGE_EXTENSIONS:
+            return ""
+        return f'<img src="{p.resolve().as_uri()}" loading="lazy" class="thumb" alt="">'
+
     def row_html(r):
         action = r["action"]
         color, badge_color = action_colors.get(action, ("#f8f9fa", "#6c757d"))
@@ -304,6 +317,7 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str,
         return (
             f'<tr style="background:{color}">'
             f"<td>{badge}</td>"
+            f"<td>{preview_html(r['path'])}</td>"
             f'<td style="word-break:break-all;font-size:13px">{path_short}</td>'
             f"<td>{r['name_orig']}</td>"
             f"<td>{r['size_fmt']}</td>"
@@ -350,6 +364,7 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str,
     <thead>
       <tr>
         <th>Acción</th>
+        <th>Vista previa</th>
         <th>Ruta</th>
         <th>Nombre</th>
         <th>Tamaño</th>
@@ -405,6 +420,7 @@ def write_html(rows: list[dict], output: Path, mode: str, ref: str, target: str,
   summary::before {{ content: "▶ "; }}
   details[open] summary::before {{ content: "▼ "; }}
   details table {{ margin-top: 8px; }}
+  .thumb {{ max-width: 120px; max-height: 120px; display: block; }}
 </style>
 </head>
 <body>
@@ -532,9 +548,13 @@ def interactive():
     print("="*55)
     print("\n¿Qué quieres hacer?")
     print("  1. Comparar con una carpeta de referencia (modo ref)")
+    print("     Marca para cuarentena lo que ya está en la referencia, para limpiar la carpeta a analizar.")
     print("  2. Buscar duplicados dentro de una carpeta (modo dedup)")
+    print("     Encuentra copias idénticas dentro de una sola carpeta y conserva una.")
     print("  3. Ejecutar cuarentena con un informe ya generado")
+    print("     Mueve a cuarentena los archivos ELIMINAR de un report.csv (no borra nada).")
     print("  4. Comprobar qué falta respaldar (modo missing)")
+    print("     Detecta archivos que no están en el backup y permite copiarlos a staging.")
     print()
 
     choice = ask("Elige una opción (1/2/3/4)").strip()
@@ -570,9 +590,9 @@ def interactive():
     keep = "shortest_path"
     if mode == "dedup":
         print("\n¿Qué copia conservar cuando hay duplicados?")
-        print("  1. La que tiene la ruta más corta (recomendado)")
-        print("  2. La más antigua")
-        print("  3. La más reciente")
+        print("  1. La que tiene la ruta más corta (recomendado; suele ser la mejor ubicada)")
+        print("  2. La más antigua (por fecha de modificación)")
+        print("  3. La más reciente (por fecha de modificación)")
         k = ask("Elige (1/2/3)", "1")
         keep = {"1": "shortest_path", "2": "oldest", "3": "newest"}.get(k, "shortest_path")
 
@@ -638,15 +658,23 @@ def main():
         return
 
     parser = argparse.ArgumentParser(description="Limpiador de duplicados.")
-    parser.add_argument("--mode", choices=["ref", "dedup", "missing"])
-    parser.add_argument("--ref", type=Path)
-    parser.add_argument("--target", type=Path)
-    parser.add_argument("--quarantine", type=Path)
-    parser.add_argument("--stage", type=Path)
-    parser.add_argument("--output", type=Path, default=Path("report.csv"))
-    parser.add_argument("--keep", choices=["shortest_path", "oldest", "newest"], default="shortest_path")
-    parser.add_argument("--execute", type=Path, metavar="CSV")
-    parser.add_argument("--execute-backup", type=Path, metavar="CSV")
+    parser.add_argument("--mode", choices=["ref", "dedup", "missing"],
+                        help="ref: marca lo ya presente en la referencia; dedup: duplicados internos; "
+                             "missing: archivos sin copia en el backup")
+    parser.add_argument("--ref", type=Path, help="Carpeta de referencia o backup (modos ref y missing)")
+    parser.add_argument("--target", type=Path, help="Carpeta a analizar")
+    parser.add_argument("--quarantine", type=Path,
+                        help="Destino de la cuarentena (por defecto: 'quarantine' junto a --target)")
+    parser.add_argument("--stage", type=Path,
+                        help="Destino del staging en modo missing (por defecto: 'to_backup' junto a --target)")
+    parser.add_argument("--output", type=Path, default=Path("report.csv"),
+                        help="CSV del informe; el HTML se genera con el mismo nombre")
+    parser.add_argument("--keep", choices=["shortest_path", "oldest", "newest"], default="shortest_path",
+                        help="Copia a conservar en modo dedup")
+    parser.add_argument("--execute", type=Path, metavar="CSV",
+                        help="Mueve a cuarentena las filas ELIMINAR del CSV")
+    parser.add_argument("--execute-backup", type=Path, metavar="CSV",
+                        help="Copia a staging las filas RESPALDAR del CSV")
     args = parser.parse_args()
 
     if args.execute:
