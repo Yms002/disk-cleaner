@@ -336,16 +336,21 @@ def _safe_rel(posix_rel: str) -> Path:
 
 
 def choose_folder(group: list[ImportItem], organized: Path, inbox: Path, today: str) -> tuple[Path, str]:
-    """Propose the disk folder for a phone folder: majority of its backed-up files, same path, or new."""
+    """Propose the disk folder for a phone folder.
+
+    Albums go to the majority folder of their backed-up files, else the same path. Camera and
+    other sources (WhatsApp, screenshots...) always go to the inbox: their files are scattered
+    across curated albums, so a majority vote would dump the whole folder into one of them.
+    """
     first = group[0].phone
     if first.kind == "camera":
         return inbox / f"{CAMERA_INBOX_PREFIX}{today}", "cámara -> bandeja"
-    votes = Counter(str(Path(i.disk_match).parent) for i in group
-                    if i.status == ON_DISK and Path(i.disk_match).is_relative_to(organized))
-    if votes:
-        folder, n = votes.most_common(1)[0]
-        return Path(folder), f"ya hay {n} de esta carpeta ahí"
     if first.kind == "album":
+        votes = Counter(str(Path(i.disk_match).parent) for i in group
+                        if i.status == ON_DISK and Path(i.disk_match).is_relative_to(organized))
+        if votes:
+            folder, n = votes.most_common(1)[0]
+            return Path(folder), f"ya hay {n} de esta carpeta ahí"
         same = organized / _safe_rel(first.folder)
         return same, "misma ruta" if same.is_dir() else "carpeta nueva"
     rel = _safe_rel(first.source) / _safe_rel(first.folder)
