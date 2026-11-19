@@ -555,9 +555,16 @@ def interactive():
     print("     Mueve a cuarentena los archivos ELIMINAR de un report.csv (no borra nada).")
     print("  4. Comprobar qué falta respaldar (modo missing)")
     print("     Detecta archivos que no están en el backup y permite copiarlos a staging.")
+    print("  5. Importar del teléfono Android (modo import)")
+    print("     Copia al disco solo las fotos/vídeos del móvil que faltan. El móvil solo se lee.")
     print()
 
-    choice = ask("Elige una opción (1/2/3/4)").strip()
+    choice = ask("Elige una opción (1/2/3/4/5)").strip()
+
+    if choice == "5":
+        from phone_import import interactive_import  # lazy: phone_import imports this module
+        interactive_import()
+        return
 
     if choice == "3":
         csv_path = Path(ask("Ruta del CSV (report.csv)").strip('"'))
