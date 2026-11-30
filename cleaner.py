@@ -37,10 +37,16 @@ def sha256(path: Path) -> str:
         return ""
 
 
-def scan_dir(root: Path) -> list[dict]:
+def _same_path(a: str, b: Path) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def scan_dir(root: Path, exclude: Path | None = None) -> list[dict]:
+    """List the files under root; the folder `exclude` (if it lies inside root) is skipped."""
     files = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d.lower() not in IGNORED_DIRS]
+        dirnames[:] = [d for d in dirnames if d.lower() not in IGNORED_DIRS
+                       and not (exclude and _same_path(os.path.join(dirpath, d), exclude))]
         for name in filenames:
             if name.lower() in IGNORED_FILES:
                 continue
@@ -100,7 +106,7 @@ def folder_totals_from(files: list[dict], base: Path) -> dict[str, int]:
 
 def mode_ref(ref: Path, target: Path, quarantine: Path) -> tuple[list[dict], dict[str, int]]:
     print(f"\n[1/4] Escaneando referencia: {ref}")
-    ref_files = scan_dir(ref)
+    ref_files = scan_dir(ref, exclude=target)  # otherwise every target file would match itself
     print(f"      {len(ref_files)} archivos")
 
     print(f"\n[2/4] Escaneando destino: {target}")
