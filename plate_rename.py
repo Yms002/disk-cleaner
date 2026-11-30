@@ -18,13 +18,15 @@ from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 
-import cv2
-import numpy as np
-from fast_alpr import ALPR
+from typing import TYPE_CHECKING
+
 from openpyxl import Workbook, load_workbook
 
 from cleaner import ask
 from phone_import import safe_name
+
+if TYPE_CHECKING:
+    from fast_alpr import ALPR
 
 PHOTO_EXTENSIONS = {".jpg", ".jpeg"}
 DETECTOR_MODEL = "yolo-v9-t-384-license-plate-end2end"
@@ -93,8 +95,11 @@ def _area(result) -> int:
     return (box.x2 - box.x1) * (box.y2 - box.y1)
 
 
-def read_plate(alpr: ALPR, path: Path) -> PlateRead:
+def read_plate(alpr: "ALPR", path: Path) -> PlateRead:
     """Read the main plate of one photo: the largest detection whose text is a valid Spanish plate."""
+    import cv2  # heavy deps are imported lazily so --execute works without them
+    import numpy as np
+
     image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)  # imread fails on non-ASCII paths
     if image is None:
         return PlateRead(path, UNREADABLE, note="no se puede abrir la imagen")
@@ -151,6 +156,8 @@ def build_plan(folder: Path, output: Path) -> None:
         return
     photos = list_photos(folder)
     print(f"\n  {len(photos)} fotos en {folder} (solo lectura)")
+    from fast_alpr import ALPR
+
     alpr = ALPR(detector_model=DETECTOR_MODEL, ocr_model=OCR_MODEL)
     reads = []
     for i, p in enumerate(photos, 1):
